@@ -21,7 +21,7 @@ concurrency:
 jobs:
   supersede:
     name: "Cancel older runs waiting for approval"
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -33,11 +33,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          DRY_RUN: ${{ github.ref != 'refs/heads/main' }}
         run: |
           python3 - <<'PY'
           import json, os, urllib.request
 
           api, repo, me = os.environ["GITHUB_API_URL"], os.environ["REPO"], int(os.environ["RUN_ID"])
+          dry = os.environ["DRY_RUN"] == "true"
 
           def call(method, path):
               req = urllib.request.Request(
@@ -53,8 +55,9 @@ jobs:
           runs = call("GET", f"/actions/workflows/{workflow}/runs?status=waiting&branch=main&per_page=100")["workflow_runs"]
           older = [r for r in runs if r["id"] < me and r["event"] in ("push", "workflow_dispatch")]
           for r in older:
-              call("POST", f"/actions/runs/{r['id']}/cancel")
-              print(f"Cancelled run {r['id']} ({r['event']}, {r['created_at']}): {r['display_title']}")
+              if not dry:
+                  call("POST", f"/actions/runs/{r['id']}/cancel")
+              print(f"{'Would cancel' if dry else 'Cancelled'} run {r['id']} ({r['event']}, {r['created_at']}): {r['display_title']}")
           if not older:
               print("No older run is waiting for approval.")
           PY
@@ -95,7 +98,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/stub
         id: plan
-        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_mass_removal }}
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.allow_mass_removal == 'true' }}
         with:
           command: plan
           detailed-exitcode: "true"
@@ -107,7 +110,8 @@ jobs:
 
   apply-dev:
     needs: plan-dev
-    if: needs.plan-dev.outputs.changes != 'false'
+    if: >-
+      !cancelled() && needs.plan-dev.result == 'success' && needs.plan-dev.outputs.changes != 'false'
     runs-on: ubuntu-latest
     environment: t-apply-d
     concurrency:
@@ -145,7 +149,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/stub
         id: plan
-        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_mass_removal }}
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.allow_mass_removal == 'true' }}
         with:
           command: plan
           detailed-exitcode: "true"
@@ -157,7 +161,8 @@ jobs:
 
   apply-val:
     needs: plan-val
-    if: needs.plan-val.outputs.changes != 'false'
+    if: >-
+      !cancelled() && needs.plan-val.result == 'success' && needs.plan-val.outputs.changes != 'false'
     runs-on: ubuntu-latest
     environment: t-apply-v
     concurrency:
@@ -195,7 +200,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/stub
         id: plan
-        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_mass_removal }}
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.allow_mass_removal == 'true' }}
         with:
           command: plan
           detailed-exitcode: "true"
@@ -207,7 +212,8 @@ jobs:
 
   apply-prod:
     needs: plan-prod
-    if: needs.plan-prod.outputs.changes != 'false'
+    if: >-
+      !cancelled() && needs.plan-prod.result == 'success' && needs.plan-prod.outputs.changes != 'false'
     runs-on: ubuntu-latest
     environment: t-apply-p
     concurrency:
