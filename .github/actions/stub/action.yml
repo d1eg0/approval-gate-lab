@@ -1,0 +1,49 @@
+name: stub
+description: the real exit-code mapping around a fake engine
+inputs:
+  command: {required: false, default: ""}
+  environment: {required: false, default: ""}
+  subscription: {required: false, default: ""}
+  detailed-exitcode: {required: false, default: ""}
+  allow-mass-removal: {required: false, default: ""}
+  nextdata-token: {required: false, default: ""}
+  app-id: {required: false, default: ""}
+  app-private-key: {required: false, default: ""}
+  org: {required: false, default: ""}
+  modules-repo: {required: false, default: ""}
+  engine-ref: {required: false, default: ""}
+  pull-request-sha: {required: false, default: ""}
+  launched: {required: false, default: ""}
+outputs:
+  changes:
+    description: changes
+    value: ${{ steps.engine.outputs.changes }}
+runs:
+  using: composite
+  steps:
+    - id: engine
+      shell: bash
+      env:
+        DETAILED_EXITCODE: ${{ inputs.detailed-exitcode }}
+        COMMAND: ${{ inputs.command }}
+        TARGET: ${{ inputs.environment }}${{ inputs.subscription }}
+        ALLOW_MASS_REMOVAL: ${{ inputs.allow-mass-removal }}
+        OUTCOMES: ${{ toJSON(github.event.inputs) }}
+      run: |
+        set -euo pipefail
+        detailed=()
+        [[ "${COMMAND}" != "plan" || "${DETAILED_EXITCODE}" != "true" ]] || detailed=(--detailed-exitcode)
+        set +e
+        python3 "${GITHUB_ACTION_PATH}/fake_engine.py" "${COMMAND}" "${detailed[@]}" | tee "${RUNNER_TEMP}/out.txt"
+        status=${PIPESTATUS[0]}
+        set -e
+        if (( ${#detailed[@]} )); then
+          # 0: nothing to change, 2: changes; anything else stays a failure.
+          case "${status}" in
+            0) echo "changes=false" >> "${GITHUB_OUTPUT}"
+               echo "Nothing to change: no approval is asked and the apply is skipped." >> "${RUNNER_TEMP}/out.txt" ;;
+            2) echo "changes=true" >> "${GITHUB_OUTPUT}"; status=0 ;;
+          esac
+        fi
+        { echo "### ${COMMAND} ${TARGET}"; cat "${RUNNER_TEMP}/out.txt"; } >> "${GITHUB_STEP_SUMMARY}"
+        exit "${status}"

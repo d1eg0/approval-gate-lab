@@ -1,0 +1,306 @@
+name: Lab query
+on:
+  workflow_dispatch:
+    inputs:
+      dev: {type: choice, options: [none, changes, refuse], default: none}
+      val: {type: choice, options: [none, changes, refuse], default: none}
+      prod: {type: choice, options: [none, changes, refuse], default: none}
+      apply_sleep: {type: string, default: "0"}
+
+env:
+  NEXTDATA_ENGINE_REF: 5a481ccfcc4426176e4a3f1ec5ae2edc64d8fd06
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-query-access-${{ github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'repository_dispatch' && format('{0}-{1}-{2}', github.event.client_payload.team, github.event.client_payload.product, github.event.client_payload.environment) || github.event_name == 'schedule' && 'drift' || format('run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  supersede:
+    name: "Cancel older runs waiting for approval"
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    continue-on-error: true
+    steps:
+      - name: Cancel older runs waiting for approval
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          api, repo, me = os.environ["GITHUB_API_URL"], os.environ["REPO"], int(os.environ["RUN_ID"])
+
+          def call(method, path):
+              req = urllib.request.Request(
+                  f"{api}/repos/{repo}{path}", method=method,
+                  headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                           "Accept": "application/vnd.github+json",
+                           "X-GitHub-Api-Version": "2022-11-28"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  body = r.read()
+                  return json.loads(body) if body else None
+
+          workflow = call("GET", f"/actions/runs/{me}")["workflow_id"]
+          runs = call("GET", f"/actions/workflows/{workflow}/runs?status=waiting&branch=main&per_page=100")["workflow_runs"]
+          older = [r for r in runs if r["id"] < me and r["event"] in ("push", "workflow_dispatch")]
+          for r in older:
+              call("POST", f"/actions/runs/{r['id']}/cancel")
+              print(f"Cancelled run {r['id']} ({r['event']}, {r['created_at']}): {r['display_title']}")
+          if not older:
+              print("No older run is waiting for approval.")
+          PY
+
+  plan:
+    name: "Plan (${{ matrix.env }})"
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    environment: iac-apply-${{ fromJSON('{"dev":"d","val":"v","prod":"p"}')[matrix.env] }}
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ${{ fromJSON(vars.NEXTDATA_ACCESS_ENVIRONMENTS || '["dev","val","prod"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        with:
+          command: plan
+          environment: ${{ matrix.env }}
+          pull-request-sha: ${{ github.event.pull_request.head.sha }}
+          lab-token: ${{ matrix.env == 'dev' && secrets.NXD_TOKEN_D || matrix.env == 'val' && secrets.NXD_TOKEN_V || matrix.env == 'prod' && secrets.NXD_TOKEN_P || '' }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
+  plan-dev:
+    name: "Plan before approval (dev)"
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && contains(fromJSON(vars.NEXTDATA_ACCESS_ENVIRONMENTS || '["dev","val","prod"]'), 'dev')
+    runs-on: ubuntu-latest
+    environment: q-run-d
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        id: plan
+        with:
+          command: plan
+          detailed-exitcode: "true"
+          environment: dev
+          lab-token: ${{ secrets.NXD_TOKEN_D }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
+  approve-dev:
+    name: "Approve dev"
+    needs: plan-dev
+    if: needs.plan-dev.outputs.changes != 'false'
+    runs-on: ubuntu-latest
+    environment: q-gate-d
+    steps:
+      - run: echo "Approver approved dev query access changes."
+
+  apply-dev:
+    name: "Apply (dev)"
+    needs: approve-dev
+    runs-on: ubuntu-latest
+    concurrency:
+      group: lab-query-access-apply-dev
+      cancel-in-progress: false
+    environment: q-run-d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        with:
+          command: apply
+          environment: dev
+          lab-token: ${{ secrets.NXD_TOKEN_D }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
+  plan-val:
+    name: "Plan before approval (val)"
+    needs: [plan-dev, apply-dev]
+    if: >-
+      !cancelled() && needs.plan-dev.result == 'success'
+      && (needs.apply-dev.result == 'success' || (needs.apply-dev.result == 'skipped' && needs.plan-dev.outputs.changes == 'false'))
+      && contains(fromJSON(vars.NEXTDATA_ACCESS_ENVIRONMENTS || '["dev","val","prod"]'), 'val')
+    runs-on: ubuntu-latest
+    environment: q-run-v
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        id: plan
+        with:
+          command: plan
+          detailed-exitcode: "true"
+          environment: val
+          lab-token: ${{ secrets.NXD_TOKEN_V }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
+  approve-val:
+    name: "Approve val"
+    needs: plan-val
+    if: needs.plan-val.outputs.changes != 'false'
+    runs-on: ubuntu-latest
+    environment: q-gate-v
+    steps:
+      - run: echo "Approver approved val query access changes."
+
+  apply-val:
+    name: "Apply (val)"
+    needs: approve-val
+    runs-on: ubuntu-latest
+    concurrency:
+      group: lab-query-access-apply-val
+      cancel-in-progress: false
+    environment: q-run-v
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        with:
+          command: apply
+          environment: val
+          lab-token: ${{ secrets.NXD_TOKEN_V }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
+  plan-prod:
+    name: "Plan before approval (prod)"
+    needs: [plan-val, apply-val]
+    if: >-
+      !cancelled() && needs.plan-val.result == 'success'
+      && (needs.apply-val.result == 'success' || (needs.apply-val.result == 'skipped' && needs.plan-val.outputs.changes == 'false'))
+      && contains(fromJSON(vars.NEXTDATA_ACCESS_ENVIRONMENTS || '["dev","val","prod"]'), 'prod')
+    runs-on: ubuntu-latest
+    environment: q-run-p
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        id: plan
+        with:
+          command: plan
+          detailed-exitcode: "true"
+          environment: prod
+          lab-token: ${{ secrets.NXD_TOKEN_P }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
+  approve-prod:
+    name: "Approve prod"
+    needs: plan-prod
+    if: needs.plan-prod.outputs.changes != 'false'
+    runs-on: ubuntu-latest
+    environment: q-gate-p
+    steps:
+      - run: echo "Approver approved prod query access changes."
+
+  apply-prod:
+    name: "Apply (prod)"
+    needs: approve-prod
+    runs-on: ubuntu-latest
+    concurrency:
+      group: lab-query-access-apply-prod
+      cancel-in-progress: false
+    environment: q-run-p
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        with:
+          command: apply
+          environment: prod
+          lab-token: ${{ secrets.NXD_TOKEN_P }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
+  after-launch:
+    name: "Apply after launch (${{ github.event.client_payload.environment }})"
+    if: github.event_name == 'repository_dispatch' && contains(fromJSON('["dev","val","prod"]'), github.event.client_payload.environment) && contains(fromJSON(vars.NEXTDATA_ACCESS_ENVIRONMENTS || '["dev","val","prod"]'), github.event.client_payload.environment)
+    runs-on: ubuntu-latest
+    environment: iac-apply-${{ fromJSON('{"dev":"d","val":"v","prod":"p"}')[github.event.client_payload.environment] }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        with:
+          command: apply
+          environment: ${{ github.event.client_payload.environment }}
+          lab-token: ${{ github.event.client_payload.environment == 'dev' && secrets.NXD_TOKEN_D || github.event.client_payload.environment == 'val' && secrets.NXD_TOKEN_V || github.event.client_payload.environment == 'prod' && secrets.NXD_TOKEN_P || '' }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+          launched: ${{ github.event.client_payload.team }}/${{ github.event.client_payload.product }}
+
+  drift:
+    name: "Drift (${{ matrix.env }})"
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    environment: iac-apply-${{ fromJSON('{"dev":"d","val":"v","prod":"p"}')[matrix.env] }}
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ${{ fromJSON(vars.NEXTDATA_ACCESS_ENVIRONMENTS || '["dev","val","prod"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/stub
+        with:
+          command: drift
+          environment: ${{ matrix.env }}
+          lab-token: ${{ matrix.env == 'dev' && secrets.NXD_TOKEN_D || matrix.env == 'val' && secrets.NXD_TOKEN_V || matrix.env == 'prod' && secrets.NXD_TOKEN_P || '' }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          app-private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          org: ${{ vars.GH_ORG }}
+          modules-repo: ${{ vars.PLATFORM_MODULES_REPO }}
+          engine-ref: ${{ env.NEXTDATA_ENGINE_REF }}
+
